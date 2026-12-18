@@ -21,7 +21,11 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
 
 fn expand_entity(args: TokenStream, input: TokenStream) -> TokenStream {
     let options = parse_macro_input!(args as EntityArgs);
-    let mut item = parse_macro_input!(input as ItemStruct);
+    let item = parse_macro_input!(input as ItemStruct);
+    entity_tokens(options, item).into()
+}
+
+fn entity_tokens(options: EntityArgs, mut item: ItemStruct) -> TokenStream2 {
     let mut relations = Vec::new();
 
     ensure_derive(&mut item, "Clone");
@@ -34,11 +38,13 @@ fn expand_entity(args: TokenStream, input: TokenStream) -> TokenStream {
 
     if let Fields::Named(fields) = &mut item.fields {
         let mut kept_fields = Punctuated::new();
-        if options.base_entity {
+        if options.base_entity != BaseEntity::None {
             kept_fields.push(parse_quote!(
                 #[sea_orm(primary_key, auto_increment = false)]
                 pub id: sea_orm::prelude::Uuid
             ));
+        }
+        if options.base_entity == BaseEntity::Audit {
             kept_fields.push(parse_quote!(pub created_at: sea_orm::prelude::DateTimeWithTimeZone));
             kept_fields.push(parse_quote!(pub updated_at: sea_orm::prelude::DateTimeWithTimeZone));
             kept_fields
@@ -72,13 +78,12 @@ fn expand_entity(args: TokenStream, input: TokenStream) -> TokenStream {
 
         #(#related_impls)*
     }
-    .into()
 }
 
 #[derive(Default)]
 struct EntityArgs {
     table_name: String,
-    base_entity: bool,
+    base_entity: BaseEntity,
 }
 
 impl Parse for EntityArgs {
@@ -94,7 +99,7 @@ impl Parse for EntityArgs {
                 input.parse::<Token![=]>()?;
                 match ident.to_string().as_str() {
                     "name" | "table_name" => options.table_name = parse_string(input)?,
-                    "base_entity" | "base" => options.base_entity = parse_bool(input)?,
+                    "base_entity" | "base" => options.base_entity = input.parse()?,
                     other => {
                         return Err(syn::Error::new_spanned(
                             ident,
@@ -103,7 +108,7 @@ impl Parse for EntityArgs {
                     }
                 }
             } else if matches!(ident.to_string().as_str(), "base_entity" | "base") {
-                options.base_entity = true;
+                options.base_entity = BaseEntity::Audit;
             } else {
                 return Err(syn::Error::new_spanned(ident, "unsupported Entity option"));
             }
@@ -415,10 +420,22 @@ fn parse_string(input: ParseStream<'_>) -> Result<String> {
     }
 }
 
-fn parse_bool(input: ParseStream<'_>) -> Result<bool> {
-    match input.parse::<Lit>()? {
-        Lit::Bool(value) => Ok(value.value),
-        lit => Err(syn::Error::new_spanned(lit, "expected boolean literal")),
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BaseEntity {
+    #[default]
+    None,
+    Id,
+    Audit,
+}
+
+impl Parse for BaseEntity {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        match input.parse::<Lit>()? {
+            Lit::Bool(value) if value.value => Ok(Self::Audit),
+            Lit::Bool(_) => Ok(Self::None),
+            Lit::Str(value) if value.value() == "id" => Ok(Self::Id),
+            lit => Err(syn::Error::new_spanned(lit, "expected true, false, or \"id\"")),
+        }
     }
 }
 
@@ -427,4 +444,40 @@ fn eat_comma(input: ParseStream<'_>) -> Result<()> {
         input.parse::<Token![,]>()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_only_generates_one_required_uuid_key_without_audit_columns() {
+        let args = syn::parse_str(r#""languages", base_entity = "id""#).unwrap();
+        let output = entity_tokens(args, parse_quote!(pub struct Model { pub locale: String }));
+        let file: syn::File = syn::parse2(output).unwrap();
+        let syn::Item::Struct(model) = &file.items[0] else { panic!("expected Model") };
+        let fields: Vec<_> = model.fields.iter().collect();
+        assert_eq!(fields.len(), 2);
+        let id = fields[0];
+        let expected: Field = parse_quote!(
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub id: sea_orm::prelude::Uuid
+        );
+        assert_eq!(quote!(#id).to_string(), quote!(#expected).to_string());
+        assert_eq!(fields[1].ident.as_ref().unwrap(), "locale");
+    }
+
+    #[test]
+    fn preserves_boolean_and_shorthand_and_rejects_unknown_bases() {
+        for (args, expected) in [
+            (r#""items", base_entity = "id""#, BaseEntity::Id),
+            (r#""items", base_entity = true"#, BaseEntity::Audit),
+            (r#""items", base"#, BaseEntity::Audit),
+            (r#""items", base = false"#, BaseEntity::None),
+            (r#""items""#, BaseEntity::None),
+        ] {
+            assert_eq!(syn::parse_str::<EntityArgs>(args).unwrap().base_entity, expected);
+        }
+        assert!(syn::parse_str::<EntityArgs>(r#""items", base = "unknown""#).is_err());
+    }
 }
